@@ -25,7 +25,7 @@
 3. Create a key and copy it (it is shown only once).
 
 ### Step 2: One-click deploy to Cloudflare Workers
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/sw-cho-serious/garmin-mcp-worker)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/nenbtsou-glitch/garmin-mcp-worker-2)
 
 You will be asked for two secrets:
 * `GARMIN_PERSONAL_API_KEY`: the Garmin key from step 1

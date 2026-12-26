@@ -1,6 +1,6 @@
 {
   "name": "garmin-mcp-worker-2",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Zero-server, zero-Python Garmin Personal API MCP Server on Cloudflare Workers",
   "main": "src/index.js",
   "type": "module",
