@@ -27,7 +27,7 @@
 ### 第二步：一鍵部署到免費 Cloudflare Workers
 > （推送到 GitHub 後即可直接點擊下方一鍵部署按鈕）
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/sw-cho-serious/garmin-mcp-worker)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/nenbtsou-glitch/garmin-mcp-worker-2)
 
 部署過程會自動請你填入兩個環境密碼（Secrets）：
 * `GARMIN_PERSONAL_API_KEY`：貼上剛才申請的 Garmin 金鑰
@@ -67,3 +67,13 @@
 npm test
 npm run dev
 ```
+
+
+### V2 完整唯讀資料目錄（候選版本）
+- `get_garmin_readonly_catalog`：列出 Garmin 官方 Python Personal API 中 23 個唯讀資料集及參數，不抓取個人生理資料。
+- `get_garmin_readonly_data`：指定單一資料集，取得原始 JSON 欄位（日期範圍每次最多 31 天，避免 Cloudflare 免費方案／回傳大小超限）。包括每日摘要、壓力、步數、水分、體重及目標、飲食、睡眠、Body Battery、HRV、VO2max、心率區間、健康年齡、每日心率、血氧、週期資料（僅適用時）、健康活動、使用者設定、活動明細及訓練內容。端點存在不代表帳號有授權或裝置有資料。
+- 歷史活動可設 `include_raw: true` 保留原始欄位，預設只輸出摘要；新工具不會呼叫任意 URL 或修改 Garmin 資料。
+- 原始檔 API 官方回傳 ZIP，可能包含 FIT 或其他類型。實際帳號授權、真實日期、分頁、活動 ID、資料可用性及原始檔內容須在既有 Worker 上部署後逐一核實。不得將原始檔或個人健康資料提供給公開日誌。
+- 官方資料來源：https://github.com/garmin/connect-personal-api-python/blob/main/src/garmin_personal_api/client.py
+
+V2 亦保留本專案原本擴充之健康摘要欄位。保留既有 Cloudflare Secrets，勿將金鑰放入網址或 Git。

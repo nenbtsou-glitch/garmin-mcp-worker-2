@@ -46,7 +46,7 @@ test("handles MCP tools/list via ?token= query param", async () => {
   assert.equal(res.status, 200);
   const data = await res.json();
   const names = data.result.tools.map((t) => t.name);
-  assert.deepEqual(names, ["get_garmin_health", "get_garmin_activities"]);
+  assert.deepEqual(names, ["get_garmin_health", "get_garmin_activities", "get_garmin_activities_by_date", "get_garmin_activity_types", "get_garmin_activity_fit", "get_garmin_readonly_catalog", "get_garmin_readonly_data"]);
 });
 
 test("handles tools/call get_garmin_health with mocked Garmin API", async () => {
@@ -317,7 +317,7 @@ test("OAuth 2.1 + PKCE end-to-end flow", async () => {
     );
   res = await callList(tokens.access_token);
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).result.tools.length, 2);
+  assert.equal((await res.json()).result.tools.length, 7);
 
   // refresh token must NOT work as access token
   assert.equal((await callList(tokens.refresh_token)).status, 401);
@@ -337,6 +337,161 @@ test("OAuth 2.1 + PKCE end-to-end flow", async () => {
     TEST_ENV
   );
   assert.equal(res.status, 200);
+});
+
+const callTool = async (name, args, authenticated = true) => {
+  const res = await worker.fetch(new Request("https://example.workers.dev/mcp", {
+    method: "POST", headers: authenticated ? { Authorization: `Bearer ${TEST_ENV.MCP_ACCESS_TOKEN}` } : {},
+    body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name, arguments: args } }),
+  }), TEST_ENV);
+  return { status: res.status, rpc: await res.json() };
+};
+const getPayload = r => JSON.parse(r.rpc.result.content[0].text);
+const exampleAct = {
+  activityId: 12345678901, activityName: "Synthetic run", activityType: { typeKey: "running" },
+  startTimeLocal: "2026-12-20 06:30:00", duration: 11643.21, distance: 42470.5,
+  averageHR: 159, avgPower: 278, averageRunningCadenceInStepsPerMinute: 194,
+};
+
+test("history passes date and sport filters to official endpoint, preserves exact IDs and pages", async () => {
+  const old = globalThis.fetch; const queries = [];
+  globalThis.fetch = async (url, init) => {
+    const u = new URL(url);
+    if (u.pathname.includes("/personal-api-key/token")) return Response.json({access_token: "test-token"});
+    assert.equal(u.origin, "https://personal.connectapi.garmin.com");
+    assert.equal(u.pathname, "/activitylist-service/activities/search/activities");
+    assert.equal(init.redirect, "error");
+    queries.push(Object.fromEntries(u.searchParams));
+    const start = Number(u.searchParams.get("start"));
+    return Response.json({data: start === 0 ? [exampleAct] : start === 1 ? [{...exampleAct, activityId:"12345678902", avgPower:undefined, distance:undefined}] : []});
+  };
+  try {
+    const a = {start_date:"2026-12-01",end_date:"2026-12-20",activity_type:"running",activity_sub_type:"trail_running",limit:20};
+    const p1 = getPayload(await callTool("get_garmin_activities_by_date", a));
+    assert.equal(p1.returned,1); assert.equal(p1.next_start,1); assert.equal(p1.activities[0].activity_id,"12345678901");
+    assert.equal(p1.activities[0].duration_seconds,11643.21); assert.equal(p1.activities[0].avg_power,278);
+    const p2 = getPayload(await callTool("get_garmin_activities_by_date", {...a,start:p1.next_start}));
+    assert.equal(p2.activities[0].activity_id,"12345678902"); assert.equal(p2.activities[0].distance_meters,null); assert.equal(p2.activities[0].avg_power,null);
+    const p3 = getPayload(await callTool("get_garmin_activities_by_date", {...a,start:p2.next_start}));
+    assert.equal(p3.next_start,null);
+    assert.deepEqual(queries[0], {start:"0",limit:"20",startDate:"2026-12-01",endDate:"2026-12-20",activityType:"running",activitySubType:"trail_running"});
+    assert.deepEqual(queries.map(q=>q.start),["0","1","2"]);
+  } finally { globalThis.fetch = old; }
+});
+
+test("invalid filters, invalid IDs and unauthenticated requests never reach Garmin", async () => {
+  const old = globalThis.fetch; let upstream=0;
+  globalThis.fetch = async () => { upstream++; throw new Error("unexpected upstream"); };
+  try {
+    const name="get_garmin_activities_by_date", base={start_date:"2026-12-01",end_date:"2026-12-20"};
+    for (const patch of [{start_date:"2026-02-30"},{end_date:"2026-11-30"},{start:-1},{limit:0},{limit:101},{activity_type:"running&token=bad"},{activity_sub_type:"trail_running"}]) {
+      const r=await callTool(name,{...base,...patch}); assert.equal(r.rpc.result.isError,true);
+    }
+    for (const activity_id of ["../x","0",-4,"1?x=1",9007199254740992]) assert.equal((await callTool("get_garmin_activity_fit",{activity_id})).rpc.result.isError,true);
+    assert.equal((await callTool(name,base,false)).status,401);
+    assert.equal((await callTool("get_garmin_activity_fit",{activity_id:"123"},false)).status,401);
+    assert.equal(upstream,0);
+  } finally {globalThis.fetch=old;}
+});
+
+test("legacy recent activity reader includes stable Activity ID and type metadata endpoint works", async () => {
+  const old=globalThis.fetch;
+  globalThis.fetch=async url=>String(url).includes("activityTypes/simple") ? Response.json([{typeKey:"running"}]) : Response.json([exampleAct]);
+  try {
+    const r=getPayload(await callTool("get_garmin_activities",{limit:5}));
+    assert.equal(r[0].activity_id,"12345678901"); assert.equal(r[0].duration_minutes,194);
+    assert.deepEqual(getPayload(await callTool("get_garmin_activity_types",{})),[{typeKey:"running"}]);
+  } finally {globalThis.fetch=old;}
+});
+
+test("history schema failures and upstream HTTP errors are explicit, not empty data", async () => {
+  const old=globalThis.fetch; const args={start_date:"2026-12-01",end_date:"2026-12-20"};
+  try {
+    globalThis.fetch=async()=>Response.json({unexpected:[]});
+    let r=await callTool("get_garmin_activities_by_date",args); assert.equal(r.rpc.result.isError,true); assert.match(r.rpc.result.content[0].text,/schema/);
+    globalThis.fetch=async()=>new Response("sensitive upstream error",{status:429});
+    r=await callTool("get_garmin_activities_by_date",args); assert.equal(r.rpc.result.isError,true); assert.match(r.rpc.result.content[0].text,/HTTP 429/); assert.doesNotMatch(r.rpc.result.content[0].text,/sensitive/);
+  } finally {globalThis.fetch=old;}
+});
+
+test("original archive is returned exclusively as a byte-exact embedded private resource", async () => {
+  const old=globalThis.fetch;
+  // Structurally valid synthetic ZIP, containing dummy FIT header (not an actual workout).
+  const bytes=Buffer.from("UEsDBBQAAAAIAORWml3nTASBCgAAAAwAAAANAAAAc3ludGhldGljLmZpdONRYAADPTfPEABQSwECFAMUAAAACADkVppd50wEgQoAAAAMAAAADQAAAAAAAAAAAAAAgAEAAAAAc3ludGhldGljLmZpdFBLBQYAAAAAAQABADsAAAA1AAAAAAA=","base64");
+  globalThis.fetch=async(url,init)=>{
+    assert.equal(new URL(url).pathname,"/download-service/files/activity/12345678901");
+    assert.match(init.headers.Accept,/application\/zip/);
+    return new Response(bytes,{headers:{"Content-Type":"application/zip"}});
+  };
+  try {
+    const r=await callTool("get_garmin_activity_fit",{activity_id:"12345678901"});
+    assert.equal(r.rpc.result.isError,undefined);
+    const resource=r.rpc.result.content[1].resource;
+    assert.equal(resource.mimeType,"application/zip");
+    assert.equal(resource.uri,"garmin://activity/12345678901/original.zip");
+    assert.deepEqual(Buffer.from(resource.blob,"base64"),bytes);
+    assert.equal(JSON.parse(r.rpc.result.content[0].text).fit_members[0].name,"synthetic.fit");
+  } finally {globalThis.fetch=old;}
+});
+
+test("ZIP errors, missing file and oversize download are not reported as successful FIT", async () => {
+  const old=globalThis.fetch;
+  try {
+    for (const make of [()=>new Response("<html>login</html>"),()=>new Response(Buffer.concat([Buffer.from([0x50,0x4b,3,4]),Buffer.alloc(25)])),()=>new Response("not found",{status:404}),()=>new Response("zip",{headers:{"Content-Length":"5000000"}}),()=>new Response(new Uint8Array(4*1024*1024+1))]) {
+      globalThis.fetch=async()=>make();
+      const r=await callTool("get_garmin_activity_fit",{activity_id:"12345678901"}); assert.equal(r.rpc.result.isError,true); assert.equal(r.rpc.result.content.length,1);
+    }
+  } finally {globalThis.fetch=old;}
+});
+
+test("catalog enumerates 23 documented datasets and preserves all returned health/activity fields", async () => {
+  const old=globalThis.fetch; const calls=[];
+  const original={data:[{calendarDate:"2026-12-20",complex:{zero:0,empty:null,sequence:[[1,2]],unknown_future_field:"keep"}}]};
+  globalThis.fetch=async(url,init)=>{
+    const u=new URL(url);
+    assert.equal(u.origin,"https://personal.connectapi.garmin.com");
+    assert.equal(init.method,undefined); // GET default
+    calls.push(u.pathname+u.search);
+    return Response.json(original);
+  };
+  try {
+    const catalog=getPayload(await callTool("get_garmin_readonly_catalog",{}));
+    assert.equal(catalog.datasets.length,23);
+    assert.equal(calls.length,0);
+    for(const {dataset,required} of catalog.datasets) {
+      const fixtures={start_date:"2026-12-01",end_date:"2026-12-20",date:"2026-12-20",today_date:"2026-12-26",activity_id:"12345678901"};
+      const args={dataset,...Object.fromEntries(required.map(k=>[k,fixtures[k]]))};
+      if(dataset==="body_battery") args.chunks=2;
+      if(dataset==="vo2_max") args.sport=["running","cycling"];
+      const r=getPayload(await callTool("get_garmin_readonly_data",args));
+      assert.equal(r.dataset,dataset);
+      assert.deepEqual(r.data,original);
+    }
+    assert.equal(calls.length,23);
+    assert.ok(calls.includes("/wellness-service/wellness/bodyBattery/reports/daily?startDate=2026-12-01&endDate=2026-12-20&chunks=2"));
+    assert.ok(calls.includes("/metrics-service/metrics/maxmet/daily/2026-12-01/2026-12-20?sport=running&sport=cycling"));
+    assert.ok(calls.includes("/activity-service/activity/12345678901/workouts"));
+  } finally {globalThis.fetch=old;}
+});
+test("raw datasets reject arbitrary endpoints, invalid dates, ranges and ids; auth enforced",async()=>{
+  const old=globalThis.fetch; let calls=0;
+  globalThis.fetch=async()=>{calls++;throw new Error("unexpected");};
+  try {
+    const tool="get_garmin_readonly_data";
+    for(const a of [{dataset:"__proto__"},{dataset:"../../token"},{dataset:"daily_stress",start_date:"2026-01-01",end_date:"2026-02-01"},{dataset:"body_battery",start_date:"2026-12-01",end_date:"2026-12-02",chunks:0},{dataset:"daily_heart_rate",date:"2026-02-30"},{dataset:"activity_details",activity_id:"123?secret=x"}]){
+      assert.equal((await callTool(tool,a)).rpc.result.isError,true);
+    }
+    assert.equal((await callTool(tool,{dataset:"profile_settings"},false)).status,401);
+    assert.equal(calls,0);
+  } finally {globalThis.fetch=old;}
+});
+test("activity raw option preserves unknown fields only when explicitly requested",async()=>{
+  const old=globalThis.fetch; globalThis.fetch=async()=>Response.json([{...exampleAct,unknownMetric:{test:7}}]);
+  try {
+    const base={start_date:"2026-12-20",end_date:"2026-12-20"};
+    assert.equal(getPayload(await callTool("get_garmin_activities_by_date",base)).activities[0].raw,undefined);
+    assert.deepEqual(getPayload(await callTool("get_garmin_activities_by_date",{...base,include_raw:true})).activities[0].raw.unknownMetric,{test:7});
+  }finally{globalThis.fetch=old;}
 });
 
 test("get_garmin_health returns extended fields (and nulls when missing)", async () => {
