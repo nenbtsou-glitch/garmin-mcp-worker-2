@@ -46,7 +46,7 @@ test("handles MCP tools/list via ?token= query param", async () => {
   assert.equal(res.status, 200);
   const data = await res.json();
   const names = data.result.tools.map((t) => t.name);
-  assert.deepEqual(names, ["get_garmin_health", "get_garmin_activities", "get_garmin_activities_by_date", "get_garmin_activity_types", "get_garmin_activity_fit", "get_garmin_readonly_catalog", "get_garmin_readonly_data"]);
+  assert.deepEqual(names, ["get_garmin_health", "get_garmin_activities", "get_garmin_activities_by_date", "get_garmin_activity_types", "get_garmin_activity_fit", "get_garmin_readonly_catalog", "get_garmin_readonly_data", "get_garmin_accounts"]);
 });
 
 test("handles tools/call get_garmin_health with mocked Garmin API", async () => {
@@ -317,7 +317,7 @@ test("OAuth 2.1 + PKCE end-to-end flow", async () => {
     );
   res = await callList(tokens.access_token);
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).result.tools.length, 7);
+  assert.equal((await res.json()).result.tools.length, 8);
 
   // refresh token must NOT work as access token
   assert.equal((await callList(tokens.refresh_token)).status, 401);
@@ -339,11 +339,11 @@ test("OAuth 2.1 + PKCE end-to-end flow", async () => {
   assert.equal(res.status, 200);
 });
 
-const callTool = async (name, args, authenticated = true) => {
+const callTool = async (name, args, authenticated = true, env=TEST_ENV) => {
   const res = await worker.fetch(new Request("https://example.workers.dev/mcp", {
     method: "POST", headers: authenticated ? { Authorization: `Bearer ${TEST_ENV.MCP_ACCESS_TOKEN}` } : {},
     body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name, arguments: args } }),
-  }), TEST_ENV);
+  }), env);
   return { status: res.status, rpc: await res.json() };
 };
 const getPayload = r => JSON.parse(r.rpc.result.content[0].text);
@@ -591,4 +591,73 @@ test("get_garmin_health returns extended fields (and nulls when missing)", async
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("V3 routes all account-dependent operations to the selected key and caches separately", async () => {
+  const old = globalThis.fetch;
+  const env={...TEST_ENV,GARMIN_PERSONAL_API_KEY:"v3-primary-key",GARMIN_PERSONAL_API_KEY_SECONDARY:"v3-secondary-key"};
+  const exchanges=[]; const reads=[];
+  const zip=Buffer.from("UEsDBBQAAAAIAORWml3nTASBCgAAAAwAAAANAAAAc3ludGhldGljLmZpdONRYAADPTfPEABQSwECFAMUAAAACADkVppd50wEgQoAAAAMAAAADQAAAAAAAAAAAAAAgAEAAAAAc3ludGhldGljLmZpdFBLBQYAAAAAAQABADsAAAA1AAAAAAA=","base64");
+  globalThis.fetch=async(url,init)=>{
+    const path=new URL(url).pathname,a=init.headers.Authorization;
+    assert.equal(new URL(url).origin,"https://personal.connectapi.garmin.com");assert.equal(init.redirect,"error");
+    if(path.includes("/personal-api-key/token")){exchanges.push(a);if(a==="ApiKey v3-primary-key")return Response.json({access_token:"bearer-primary"});if(a==="ApiKey v3-secondary-key")return Response.json({access_token:"bearer-secondary"});throw Error("unexpected key");}
+    assert.match(a,/^Bearer bearer-(primary|secondary)$/);const secondary=a.endsWith("secondary");reads.push([path,secondary]);
+    if(path.includes("/download-service/"))return new Response(zip,{headers:{"Content-Type":"application/zip"}});
+    if(path.includes("activityTypes"))return Response.json([{key:secondary?"walking":"running"}]);
+    if(path.includes("activities/search"))return Response.json([{...exampleAct,activityId:secondary?11111111112:11111111111}]);
+    if(path.includes("dailysummaries"))return Response.json([{totalSteps:secondary?222:111}]);
+    if(path.includes("/dailySleep"))return Response.json({dailySleepDTO:{sleepTimeSeconds:secondary?20000:10000}});
+    if(path.includes("/hrv-service/"))return Response.json({hrvSummary:{lastNightAvg:secondary?22:11}});
+    return Response.json({which:secondary?"secondary":"primary"});
+  };
+  try {
+    const accounts=getPayload(await callTool("get_garmin_accounts",{},true,env));assert.equal(accounts.default_account,"ultranenb");assert.deepEqual(accounts.accounts,[{account:"ultranenb",configured:true},{account:"secondary",configured:true}]);assert.equal(exchanges.length,0);
+    const [a,b]=await Promise.all([callTool("get_garmin_health",{date:"2026-12-20"},true,env),callTool("get_garmin_health",{date:"2026-12-20",account:"secondary"},true,env)]);
+    assert.equal(getPayload(a).account,"ultranenb");assert.equal(getPayload(a).steps,111);assert.equal(getPayload(b).account,"secondary");assert.equal(getPayload(b).steps,222);assert.equal(getPayload(b).hrv_last_night_avg,22);
+    assert.deepEqual(exchanges.sort(),["ApiKey v3-primary-key","ApiKey v3-secondary-key"]);
+    for(const account of ["ultranenb","secondary"]){
+      const expected=account==="secondary"?"11111111112":"11111111111";
+      let a=getPayload(await callTool("get_garmin_activities",{account},true,env));assert.equal(a[0].activity_id,expected);assert.equal(a[0].account,account);
+      let h=getPayload(await callTool("get_garmin_activities_by_date",{account,start_date:"2026-12-20",end_date:"2026-12-20"},true,env));assert.equal(h.activities[0].activity_id,expected);assert.equal(h.account,account);
+      let t=getPayload(await callTool("get_garmin_activity_types",{account},true,env));assert.equal(t[0].key,account==="secondary"?"walking":"running");
+      let d=getPayload(await callTool("get_garmin_readonly_data",{dataset:"profile_settings",account},true,env));assert.equal(d.account,account);assert.equal(d.data.which,account==="secondary"?"secondary":"primary");
+      let f=await callTool("get_garmin_activity_fit",{activity_id:expected,account},true,env);assert.equal(getPayload(f).account,account);assert.equal(f.rpc.result.content[1].resource.uri,account==="secondary"?`garmin://account/secondary/activity/${expected}/original.zip`:`garmin://activity/${expected}/original.zip`);
+    }
+    assert.equal(exchanges.length,2);assert.ok(reads.some(x=>x[1])&&reads.some(x=>!x[1]));
+    let rest=await worker.fetch(new Request("https://example.workers.dev/health?date=2026-12-20&account=secondary",{headers:{Authorization:`Bearer ${env.MCP_ACCESS_TOKEN}`}}),env);assert.equal((await rest.json()).account,"secondary");
+  } finally {globalThis.fetch=old;}
+});
+
+test("V3 rejects invalid/missing/identical second keys without touching the original account",async()=>{
+ const old=globalThis.fetch;let calls=0;globalThis.fetch=async()=>{calls++;throw Error("unexpected upstream")};
+ try{
+   for(const args of [{account:"wrong"},{account:null},{account:""},{account:"secondary"}]){let r=await callTool("get_garmin_activities",args,true,TEST_ENV);assert.equal(r.rpc.result.isError,true);}
+   const identical={...TEST_ENV,GARMIN_PERSONAL_API_KEY_SECONDARY:TEST_ENV.GARMIN_PERSONAL_API_KEY};
+   assert.equal((await callTool("get_garmin_health",{account:"secondary"},true,identical)).rpc.result.isError,true);
+   assert.equal((await callTool("get_garmin_activities",{account:"secondary"},false,identical)).status,401);
+   assert.equal(calls,0);
+ }finally{globalThis.fetch=old;}
+});
+
+test("V3 secondary key rotation and per-account 401 refresh never reuse another account's bearer",async()=>{
+ const old=globalThis.fetch;let tokens=[],calls=[], secondaryN=0, primaryN=0, rejectSecondary=false;
+ const env={...TEST_ENV,GARMIN_PERSONAL_API_KEY:"rot-primary",GARMIN_PERSONAL_API_KEY_SECONDARY:"rot-secondary-a"};
+ globalThis.fetch=async(url,init)=>{
+  const a=init.headers.Authorization;if(String(url).includes("/personal-api-key/token")){
+    tokens.push(a);if(a==="ApiKey rot-primary")return Response.json({access_token:`p-${++primaryN}`});
+    if(a==="ApiKey rot-secondary-a")return Response.json({access_token:`a-${++secondaryN}`});
+    if(a==="ApiKey rot-secondary-b")return Response.json({access_token:`b-${++secondaryN}`});
+    if(a==="ApiKey bad-secondary")return new Response("secret key rejected",{status:401});
+    throw Error("unexpected key");}
+  calls.push(a);if(rejectSecondary&&a==="Bearer a-1"){rejectSecondary=false;return new Response("denied",{status:401});}return Response.json({tokenType:a.slice(7,8)});
+ };
+ try{
+  const read=async(account,e=env)=>getPayload(await callTool("get_garmin_readonly_data",{account,dataset:"profile_settings"},true,e));
+  assert.equal((await read("ultranenb")).data.tokenType,"p");assert.equal((await read("secondary")).data.tokenType,"a");
+  rejectSecondary=true;assert.equal((await read("secondary")).data.tokenType,"a");assert.equal(secondaryN,2);assert.equal(primaryN,1);
+  const rotated={...env,GARMIN_PERSONAL_API_KEY_SECONDARY:"rot-secondary-b"};assert.equal((await read("secondary",rotated)).data.tokenType,"b");assert.equal((await read("ultranenb",rotated)).data.tokenType,"p");
+  const bad={...env,GARMIN_PERSONAL_API_KEY_SECONDARY:"bad-secondary"};const r=await callTool("get_garmin_readonly_data",{account:"secondary",dataset:"profile_settings"},true,bad);assert.equal(r.rpc.result.isError,true);assert.match(r.rpc.result.content[0].text,/secondary.*401/);assert.doesNotMatch(r.rpc.result.content[0].text,/bad-secondary|secret key/);
+  assert.equal((await read("ultranenb",bad)).data.tokenType,"p");assert.equal(primaryN,1);assert.deepEqual(tokens,["ApiKey rot-primary","ApiKey rot-secondary-a","ApiKey rot-secondary-a","ApiKey rot-secondary-b","ApiKey bad-secondary"]);
+ }finally{globalThis.fetch=old;}
 });
