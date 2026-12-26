@@ -1,6 +1,7 @@
 name = "garmin-mcp-worker-2"
 main = "src/index.js"
 compatibility_date = "2026-10-01"
+compatibility_flags = ["fetch_redirect_error"]
 
 [vars]
 # Optional default timezone offset or label
