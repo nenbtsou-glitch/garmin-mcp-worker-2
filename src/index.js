@@ -38,6 +38,58 @@ const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "get_garmin_activities_by_date",
+    description: "Read-only historical Garmin activities within an inclusive local date range. Use get_garmin_activity_types for valid sport keys. Follow next_start until it is null; a short page does not prove the end.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      required: ["start_date", "end_date"],
+      properties: {
+        start_date: { type: "string", description: "First local date, YYYY-MM-DD" },
+        end_date: { type: "string", description: "Last local date, YYYY-MM-DD (inclusive)" },
+        activity_type: { type: "string", description: "Parent type key, e.g. running; omit for all" },
+        activity_sub_type: { type: "string", description: "Optional child type key; requires activity_type" },
+        start: { type: "integer", minimum: 0, default: 0, description: "Offset (use next_start from the previous page)" },
+        limit: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+        include_raw: { type: "boolean", default: false, description: "Include unmodified Garmin activity records (may contain personal data). Only request when needed." },
+      },
+    },
+  },
+  {
+    name: "get_garmin_activity_types",
+    description: "Read-only Garmin activity type keys and subtype hierarchy for historical search filters.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "get_garmin_activity_fit",
+    description: "Read the original Garmin activity archive by a verified activity_id from historical search. Returns a private embedded ZIP resource; parse its FIT file(s) if present. Never assumes FIT is present. No public URL or token is generated.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    inputSchema: { type: "object", additionalProperties: false, required: ["activity_id"], properties: {
+      activity_id: { type: "string", pattern: "^[1-9][0-9]*$", description: "Exact Garmin Activity ID from the activity list (string)" },
+    } },
+  },
+  {
+    name: "get_garmin_readonly_catalog",
+    description: "List documented Garmin Personal API datasets, required arguments, and ranges; no biometric data is fetched. Availability depends on the user's Garmin entitlement and device.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "get_garmin_readonly_data",
+    description: "Fetch one documented Garmin Personal API dataset without dropping original fields. Use the catalog to select the dataset and arguments. Health data is private; request only relevant datasets, at most 31 dates per request.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    inputSchema: { type: "object", additionalProperties: false, required: ["dataset"], properties: {
+      dataset: { type: "string", description: "Exact dataset key from get_garmin_readonly_catalog" },
+      date: { type: "string", description: "YYYY-MM-DD for single-day datasets" },
+      start_date: { type: "string" }, end_date: { type: "string" },
+      today_date: { type: "string", description: "YYYY-MM-DD; menstrual cycle day view only" },
+      activity_id: { type: "string", description: "Exact positive Activity ID" },
+      chunks: { type: "integer", minimum: 1, maximum: 100, description: "Optional Body Battery chunks" },
+      sport: { type: "array", maxItems: 10, items: {type:"string"}, description: "Optional VO2max sport keys" },
+    } },
+  },
 ];
 
 const CORS_HEADERS = {
@@ -55,6 +107,7 @@ function jsonResponse(payload, status = 200) {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
       ...CORS_HEADERS,
     },
   });
@@ -495,31 +548,21 @@ async function getGarminToken(env, forceRefresh = false) {
 /**
  * Fetch a Garmin Personal API endpoint with automatic single retry on 401.
  */
-async function fetchGarmin(path, env) {
+async function fetchGarminResponse(path, env, accept = "application/json") {
   const doFetch = async (token) =>
     fetch(`${GARMIN_BASE_URL}${path}`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/json",
-      },
+      redirect: "error",
+      headers: { Authorization: `Bearer ${token}`, Accept: accept },
     });
+  let resp = await doFetch(await getGarminToken(env));
+  if (resp.status === 401) resp = await doFetch(await getGarminToken(env, true));
+  return resp;
+}
 
-  let token = await getGarminToken(env, false);
-  let resp = await doFetch(token);
-
-  if (resp.status === 401) {
-    token = await getGarminToken(env, true);
-    resp = await doFetch(token);
-  }
-
+async function fetchGarmin(path, env) {
+  const resp = await fetchGarminResponse(path, env);
   if (!resp.ok) {
-    let detail = "";
-    try {
-      detail = (await resp.text()).slice(0, 300);
-    } catch {
-      // ignore body read failures
-    }
-    return { __upstreamError: true, status: resp.status, detail };
+    return { __upstreamError: true, status: resp.status };
   }
   return resp.json();
 }
@@ -691,22 +734,249 @@ async function getGarminHealth(dateInput, env, { debug = false } = {}) {
  * Fetch recent Garmin activities.
  */
 async function getGarminActivities(limitInput, env) {
-  const limit = Math.min(Math.max(Number(limitInput) || 5, 1), 20);
-  const raw = await fetchGarmin(
-    `/activitylist-service/activities/search/activities?start=0&limit=${limit}`,
-    env
-  );
+  const limit = Math.min(Math.max(Math.trunc(Number(limitInput)) || 5, 1), 20);
+  const raw = await fetchGarmin(`/activitylist-service/activities/search/activities?start=0&limit=${limit}`, env);
+  if (raw?.__upstreamError) return raw;
+  return activityRows(raw).map(activitySummary);
+}
 
-  if (!Array.isArray(raw)) return raw;
-  return raw.map((act) => ({
+function activityRows(raw) {
+  const rows = Array.isArray(raw) ? raw : raw?.activities ?? raw?.data;
+  if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== "object" || Array.isArray(row))) {
+    throw new Error("Garmin activity response schema is not recognized; no data inferred.");
+  }
+  return rows;
+}
+
+function exactId(value) {
+  if (typeof value === "number" && !Number.isSafeInteger(value)) return null;
+  const id = String(value ?? "");
+  return /^[1-9][0-9]{0,29}$/.test(id) ? id : null;
+}
+
+function metric(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function activitySummary(act) {
+  const duration = metric(act.duration);
+  const distance = metric(act.distance);
+  return {
+    activity_id: exactId(act.activityId ?? act.activity_id),
     name: act.activityName || "Activity",
     type: act.activityType?.typeKey || null,
     start_time_local: act.startTimeLocal || null,
-    duration_minutes: act.duration ? Math.round(act.duration / 60) : 0,
-    distance_km: act.distance ? Number((act.distance / 1000).toFixed(2)) : 0,
-    calories: act.calories ?? null,
-    avg_hr: act.averageHR ?? null,
-  }));
+    start_time_gmt: act.startTimeGMT || null,
+    duration_seconds: duration,
+    duration_minutes: duration === null ? null : Math.round(duration / 60),
+    distance_meters: distance,
+    distance_km: distance === null ? null : Number((distance / 1000).toFixed(2)),
+    calories: metric(act.calories),
+    avg_hr: metric(act.averageHR),
+    max_hr: metric(act.maxHR),
+    avg_power: metric(act.avgPower ?? act.averagePower),
+    avg_running_cadence: metric(act.averageRunningCadenceInStepsPerMinute),
+  };
+}
+
+function validDate(value, field) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error(`${field} must be YYYY-MM-DD`);
+  const d = new Date(value + "T00:00:00Z");
+  if (!Number.isFinite(d.getTime()) || d.toISOString().slice(0, 10) !== value) throw new Error(`${field} is not a calendar date`);
+  return value;
+}
+
+function nonnegativeInt(value, fallback, max, field) {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < 0 || value > max) throw new Error(`${field} must be an integer from 0 to ${max}`);
+  return value;
+}
+
+function sportKey(value, field) {
+  if (value === undefined || value === "all") return null;
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(value)) throw new Error(`${field} is not a valid type key`);
+  return value;
+}
+
+function requireUpstreamSuccess(raw, label) {
+  if (raw?.__upstreamError) throw new Error(`${label}: Garmin API HTTP ${raw.status}`);
+  return raw;
+}
+
+async function getGarminActivitiesByDate(args, env) {
+  const start_date = validDate(args.start_date, "start_date");
+  const end_date = validDate(args.end_date, "end_date");
+  if (start_date > end_date) throw new Error("start_date must not be after end_date");
+  const start = nonnegativeInt(args.start, 0, 1000000, "start");
+  const limit = nonnegativeInt(args.limit, 20, 100, "limit");
+  if (!limit) throw new Error("limit must be at least 1");
+  const type = sportKey(args.activity_type, "activity_type");
+  const subtype = sportKey(args.activity_sub_type, "activity_sub_type");
+  if (subtype && !type) throw new Error("activity_sub_type requires activity_type");
+  const query = new URLSearchParams({ start: String(start), limit: String(limit), startDate: start_date, endDate: end_date });
+  if (type) query.set("activityType", type);
+  if (subtype) query.set("activitySubType", subtype);
+  const raw = requireUpstreamSuccess(await fetchGarmin(`/activitylist-service/activities/search/activities?${query}`, env), "Activity search");
+  const originals = activityRows(raw);
+  const rows = originals.map(activitySummary);
+  if (args.include_raw === true) rows.forEach((row, index) => { row.raw = originals[index]; });
+  return { start_date, end_date, activity_type: type, activity_sub_type: subtype, start, limit, returned: rows.length,
+    next_start: rows.length ? start + rows.length : null,
+    missing_activity_ids: rows.filter(row => !row.activity_id).length, activities: rows };
+}
+
+// Documented Garmin Personal API read-only surface. Each route is fixed;
+// user inputs are validated dates, activity IDs or constrained query values.
+const READONLY_DATASETS = Object.freeze({
+  daily_stress: ["range", (a,b) => `/usersummary-service/stats/stress/daily/${a}/${b}`],
+  daily_steps: ["range", (a,b) => `/usersummary-service/stats/steps/daily/${a}/${b}`],
+  daily_hydration: ["range", (a,b) => `/usersummary-service/stats/hydration/daily/${a}/${b}`],
+  weight_goals: ["range", (a,b) => `/goal-service/goal/user/effective/weightgoal/${a}/${b}`],
+  weight_measurements: ["range", (a,b) => `/weight-service/weight/range/${a}/${b}?includeAll=true`],
+  food_logs: ["date", a => `/nutrition-service/food/logs/${a}`],
+  profile_settings: ["none", () => "/userprofile-service/userprofile/settings"],
+  daily_sleep: ["date", a => `/sleep-service/sleep/dailySleep?date=${a}`],
+  sleep_summaries: ["range", (a,b) => `/sleep-service/sleep/dailySleepSummariesByDate?startDate=${a}&endDate=${b}`],
+  body_battery: ["range", (a,b,args) => {
+    const q = new URLSearchParams({startDate:a,endDate:b});
+    if (args.chunks !== undefined) {
+      const n = nonnegativeInt(args.chunks,1,100,"chunks");
+      if (!n) throw new Error("chunks must be positive");
+      q.set("chunks",String(n));
+    }
+    return "/wellness-service/wellness/bodyBattery/reports/daily?"+q;
+  }],
+  daily_summaries: ["range", (a,b) => `/usersummary-service/v2/dailysummaries?startDate=${a}&endDate=${b}`],
+  daily_hrv: ["date", a => `/hrv-service/hrv/${a}`],
+  hrv_summaries: ["range", (a,b) => `/hrv-service/hrv/daily/${a}/${b}`],
+  vo2_max: ["range", (a,b,args) => {
+    const q = new URLSearchParams();
+    if (args.sport !== undefined) {
+      if (!Array.isArray(args.sport) || args.sport.length > 10) throw new Error("sport must be a list of up to 10 sport keys");
+      for (const sport of args.sport) {
+        const k = sportKey(sport,"sport"); if (!k) throw new Error("sport must be a specific sport key");
+        q.append("sport",k);
+      }
+    }
+    return `/metrics-service/metrics/maxmet/daily/${a}/${b}`+(q.size?"?"+q:"");
+  }],
+  heart_rate_zones: ["none", () => "/biometric-service/heartRateZones/v2"],
+  fitness_age: ["date", a => `/fitnessage-service/fitnessage/v2/${a}`],
+  daily_heart_rate: ["date", a => `/wellness-service/wellness/dailyHeartRate?date=${a}`],
+  menstrual_cycle_summary: ["date", a => `/periodichealth-service/menstrualcycle/summary/${a}`],
+  menstrual_cycle_day_view: ["date_pair", (a,b) => `/periodichealth-service/menstrualcycle/dayview/${a}?todayDate=${b}`],
+  daily_spo2: ["date", a => `/wellness-service/wellness/daily/spo2acclimation/${a}`],
+  wellness_activity: ["range", (a,b) => `/wellnessactivity-service/activity/summary/range/${a}/${b}`],
+  activity_details: ["id", id => `/activity-service/activity/${id}`],
+  activity_workouts: ["id", id => `/activity-service/activity/${id}/workouts`],
+});
+function readonlyCatalog() {
+  return { source:"Garmin official Personal API Python client", max_days_per_range:31,
+    availability:"Documented, not proof of device or account data availability.",
+    datasets:Object.entries(READONLY_DATASETS).map(([dataset,[kind]]) => ({
+      dataset, required: {range:["start_date","end_date"], date:["date"], date_pair:["date","today_date"], id:["activity_id"], none:[]}[kind],
+      optional: dataset === "body_battery" ? ["chunks"] : dataset === "vo2_max" ? ["sport"] : [],
+    })),
+    other_tools:["get_garmin_health","get_garmin_activities","get_garmin_activities_by_date","get_garmin_activity_types","get_garmin_activity_fit"],
+  };
+}
+async function getReadonlyData(args,env) {
+  if (typeof args.dataset !== "string" || !Object.hasOwn(READONLY_DATASETS,args.dataset)) throw new Error("Unknown documented read-only dataset");
+  const [kind,route]=READONLY_DATASETS[args.dataset];
+  let a,b;
+  if (kind==="range") {
+    a=validDate(args.start_date,"start_date"); b=validDate(args.end_date,"end_date");
+    if (a>b || (Date.parse(b)-Date.parse(a))/86400000>=31) throw new Error("Choose an inclusive range of 1–31 days");
+  } else if (kind==="date" || kind==="date_pair") {
+    a=validDate(args.date,"date");
+    if(kind==="date_pair") b=validDate(args.today_date,"today_date");
+  } else if(kind==="id") {
+    a=exactId(args.activity_id);
+    if(!a) throw new Error("activity_id must be the exact positive Garmin Activity ID");
+  }
+  const path=route(a,b,args);
+  const data=requireUpstreamSuccess(await fetchGarmin(path,env),args.dataset);
+  return {dataset:args.dataset,data};
+}
+
+const MAX_ORIGINAL_BYTES = 4 * 1024 * 1024;
+async function readBoundedArchive(response) {
+  const declaredSize = Number(response.headers.get("Content-Length"));
+  if (declaredSize > MAX_ORIGINAL_BYTES) throw new Error("Original archive exceeds 4 MiB MCP limit; no partial archive returned.");
+  if (!response.body) throw new Error("Garmin returned an empty original archive");
+  const reader = response.body.getReader();
+  let total = 0;
+  const chunks = [];
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_ORIGINAL_BYTES) { await reader.cancel(); throw new Error("Original archive exceeds 4 MiB MCP limit; no partial archive returned."); }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  // ZIP local-file signature only: do not mislabel an HTML/JSON response as a ZIP.
+  if (total < 22 || bytes[0] !== 0x50 || bytes[1] !== 0x4b || bytes[2] !== 3 || bytes[3] !== 4) {
+    throw new Error("Garmin did not return a recognizable nonempty ZIP archive");
+  }
+  return bytes;
+}
+
+// Inspect ZIP central directory without inflating arbitrary data. A valid
+// archive may contain GPX/TCX or several files instead of a FIT file.
+function archiveMembers(bytes) {
+  const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  let eocd=-1;
+  for(let i=bytes.length-22;i>=Math.max(0,bytes.length-65557);i--) {
+    if(v.getUint32(i,true)===0x06054b50 && i+22+v.getUint16(i+20,true)===bytes.length){eocd=i;break;}
+  }
+  if(eocd<0 || v.getUint16(eocd+4,true)!==0 || v.getUint16(eocd+6,true)!==0) throw new Error("ZIP directory is absent or spans disks");
+  const count=v.getUint16(eocd+10,true), size=v.getUint32(eocd+12,true), start=v.getUint32(eocd+16,true);
+  if(count===0 || count===65535 || count!==v.getUint16(eocd+8,true) || start+size!==eocd || count>1000) throw new Error("ZIP directory is not a supported single-disk archive");
+  const members=[];
+  let pos=start;
+  for(let i=0;i<count;i++){
+    if(pos+46>eocd || v.getUint32(pos,true)!==0x02014b50) throw new Error("Invalid ZIP directory entry");
+    const nameLen=v.getUint16(pos+28,true), extra=v.getUint16(pos+30,true), comment=v.getUint16(pos+32,true);
+    const next=pos+46+nameLen+extra+comment;
+    if(!nameLen || next>eocd) throw new Error("Truncated ZIP directory entry");
+    const name=new TextDecoder().decode(bytes.subarray(pos+46,pos+46+nameLen));
+    const local=v.getUint32(pos+42,true);
+    if(local+30>start || v.getUint32(local,true)!==0x04034b50) throw new Error("Invalid ZIP member offset");
+    const compressed_bytes=v.getUint32(pos+20,true), uncompressed_bytes=v.getUint32(pos+24,true);
+    const dataStart=local+30+v.getUint16(local+26,true)+v.getUint16(local+28,true);
+    if(dataStart+compressed_bytes>start) throw new Error("Truncated ZIP member");
+    members.push({name,compressed_bytes,uncompressed_bytes,encrypted:Boolean(v.getUint16(pos+8,true)&1),fit:/\.fit$/i.test(name)&&!name.endsWith("/")});
+    pos=next;
+  }
+  if(pos!==eocd) throw new Error("ZIP directory size mismatch");
+  return members;
+}
+
+function encodeArchive(bytes) {
+  let result = "";
+  // Multiples of 3 avoid padding in intermediate chunks.
+  for (let offset = 0; offset < bytes.length; offset += 24576) {
+    result += btoa(String.fromCharCode(...bytes.subarray(offset, offset + 24576)));
+  }
+  return result;
+}
+
+async function getGarminActivityFit(activityId, env) {
+  const id = exactId(activityId);
+  if (!id) throw new Error("activity_id must be the exact positive Garmin Activity ID");
+  const resp = await fetchGarminResponse(`/download-service/files/activity/${id}`, env, "application/zip, application/x-zip-compressed, application/octet-stream");
+  if (!resp.ok) throw new Error(`Original activity download: Garmin API HTTP ${resp.status}`);
+  const bytes = await readBoundedArchive(resp);
+  const members = archiveMembers(bytes);
+  return { content: [
+    { type: "text", text: JSON.stringify({ activity_id: id, bytes: bytes.length, format: "zip", fit_members: members.filter(member => member.fit), members, note: "Directory validated; FIT content must still be decompressed and parsed. A missing FIT member is not a successful FIT download." }) },
+    { type: "resource", resource: { uri: `garmin://activity/${id}/original.zip`, mimeType: "application/zip", blob: encodeArchive(bytes) } },
+  ] };
 }
 
 /**
@@ -726,7 +996,7 @@ async function handleMcpPost(request, env) {
     return jsonRpcResult(id, {
       protocolVersion: "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "garmin-mcp-worker", version: "1.0.0" },
+      serverInfo: { name: "garmin-mcp-worker", version: "2.0.0" },
     });
   }
 
@@ -748,6 +1018,16 @@ async function handleMcpPost(request, env) {
         data = await getGarminHealth(args.date, env);
       } else if (toolName === "get_garmin_activities") {
         data = await getGarminActivities(args.limit, env);
+      } else if (toolName === "get_garmin_activities_by_date") {
+        data = await getGarminActivitiesByDate(args, env);
+      } else if (toolName === "get_garmin_activity_types") {
+        data = requireUpstreamSuccess(await fetchGarmin("/activity-service/activity/activityTypes/simple", env), "Activity types");
+      } else if (toolName === "get_garmin_readonly_catalog") {
+        data = readonlyCatalog();
+      } else if (toolName === "get_garmin_readonly_data") {
+        data = await getReadonlyData(args,env);
+      } else if (toolName === "get_garmin_activity_fit") {
+        return jsonRpcResult(id, await getGarminActivityFit(args.activity_id, env));
       } else {
         return jsonRpcError(id, -32601, `Unknown tool: ${toolName}`);
       }
