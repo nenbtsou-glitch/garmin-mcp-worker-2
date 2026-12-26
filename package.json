@@ -1,6 +1,6 @@
 {
   "name": "garmin-mcp-worker-2",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "Zero-server, zero-Python Garmin Personal API MCP Server on Cloudflare Workers",
   "main": "src/index.js",
   "type": "module",
@@ -14,6 +14,9 @@
     "bindings": {
       "GARMIN_PERSONAL_API_KEY": {
         "description": "Garmin Personal API Key. Create one at https://connect.garmin.com/app/settings/personalApiToken; it is shown only once."
+      },
+      "GARMIN_PERSONAL_API_KEY_SECONDARY": {
+        "description": "Optional distinct Personal API Key for second Garmin account, selected only with account=secondary. Never enter the primary key here."
       },
       "MCP_ACCESS_TOKEN": {
         "description": "Any long random password you invent. It locks your personal MCP URL (used as ?token=... or Bearer header)."

@@ -6,8 +6,39 @@
 const GARMIN_BASE_URL = "https://personal.connectapi.garmin.com";
 const TOKEN_TTL_MS = 5.5 * 60 * 60 * 1000; // Refresh slightly before 6h expiry
 
-let cachedBearerToken = null;
-let cachedTokenExpiresAt = 0;
+// Only the selected account is passed into Garmin requests. Never fall back from a
+// requested second account to the primary, even when a key is missing or invalid.
+const DEFAULT_ACCOUNT = "ultranenb";
+const SECONDARY_ACCOUNT = "secondary";
+const ACCOUNT_SECRET = Object.freeze({ ultranenb: "GARMIN_PERSONAL_API_KEY", secondary: "GARMIN_PERSONAL_API_KEY_SECONDARY" });
+const ACCOUNT_ARGUMENT = { type:"string", enum:[DEFAULT_ACCOUNT, SECONDARY_ACCOUNT], default:DEFAULT_ACCOUNT,
+  description:"Garmin account alias. Omit for ultranenb (original account); specify secondary explicitly for the second account." };
+const tokenCache = new Map(); // one independent entry per account; key fingerprint invalidates on secret rotation
+function selectAccount(account = DEFAULT_ACCOUNT) {
+  if (typeof account !== "string" || !Object.hasOwn(ACCOUNT_SECRET, account)) throw new Error("account must be ultranenb or secondary");
+  return account;
+}
+function normalizeKey(input) {
+  return typeof input === "string" ? input.trim().replace(/^apikey\s+/i, "").trim() : "";
+}
+function accountContext(env, input) {
+  const account = selectAccount(input);
+  const apiKey = normalizeKey(env[ACCOUNT_SECRET[account]]);
+  if (!apiKey) throw new Error(`Garmin account ${account}: API Key secret is not configured.`);
+  if (/[\s<>]/.test(apiKey)) throw new Error(`Garmin account ${account}: API Key format is invalid.`);
+  if (account === SECONDARY_ACCOUNT && apiKey === normalizeKey(env.GARMIN_PERSONAL_API_KEY)) {
+    throw new Error("The secondary Garmin API Key must be distinct from the original account key.");
+  }
+  return Object.freeze({ account, apiKey, TIMEZONE: env.TIMEZONE || "Asia/Taipei" });
+}
+function listAccounts(env) {
+  const primary = normalizeKey(env.GARMIN_PERSONAL_API_KEY);
+  const secondary = normalizeKey(env.GARMIN_PERSONAL_API_KEY_SECONDARY);
+  return { default_account:DEFAULT_ACCOUNT, accounts:[
+    { account:DEFAULT_ACCOUNT, configured: Boolean(primary) },
+    { account:SECONDARY_ACCOUNT, configured: Boolean(secondary && secondary !== primary) }
+  ], note:"Configuration only; a successful data query is required to verify each account. Always explicitly select secondary for the second account." };
+}
 
 const MCP_TOOLS = [
   {
@@ -90,7 +121,19 @@ const MCP_TOOLS = [
       sport: { type: "array", maxItems: 10, items: {type:"string"}, description: "Optional VO2max sport keys" },
     } },
   },
+  {
+    name:"get_garmin_accounts",
+    description:"List the two supported account aliases, default selection and whether separate keys are configured. Does not expose keys or personal data.",
+    annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true},
+    inputSchema:{type:"object",properties:{},additionalProperties:false},
+  },
 ];
+for (const tool of MCP_TOOLS) {
+  if (!["get_garmin_accounts", "get_garmin_readonly_catalog"].includes(tool.name)) {
+    tool.inputSchema.properties.account = ACCOUNT_ARGUMENT;
+    tool.description += " Specify account=secondary for the second account; default is ultranenb. Never combine account data implicitly.";
+  }
+}
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -504,45 +547,36 @@ async function handleOAuthRoutes(request, env, url) {
 /**
  * Exchange GARMIN_PERSONAL_API_KEY for a Garmin Bearer token, caching in isolate memory.
  */
-async function getGarminToken(env, forceRefresh = false) {
-  if (!forceRefresh && cachedBearerToken && Date.now() < cachedTokenExpiresAt) {
-    return cachedBearerToken;
+async function getGarminToken(ctx, forceRefresh = false) {
+  // No key value, token or fingerprint is ever returned to the MCP caller.
+  const fingerprint = b64urlEncode(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(ctx.apiKey))));
+  let entry = tokenCache.get(ctx.account);
+  if (!entry || entry.fingerprint !== fingerprint) {
+    entry = { fingerprint, token:null, expiresAt:0, pending:null };
+    tokenCache.set(ctx.account, entry);
   }
-
-  let rawKey = (env.GARMIN_PERSONAL_API_KEY || "").trim();
-  if (!rawKey) {
-    throw new Error("GARMIN_PERSONAL_API_KEY secret is not configured.");
-  }
-  if (rawKey.toLowerCase().startsWith("apikey ")) {
-    rawKey = rawKey.slice(7).trim();
-  }
-
-  const resp = await fetch(
-    `${GARMIN_BASE_URL}/personalapitoken-service/personal-api/personal-api-key/token`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `ApiKey ${rawKey}`,
-        Accept: "*/*",
-      },
-    }
-  );
-
-  if (!resp.ok) {
-    throw new Error(`Garmin token exchange failed (HTTP ${resp.status})`);
-  }
-
-  let token = (await resp.text()).trim();
-  try {
-    const parsed = JSON.parse(token);
-    token = parsed.access_token || parsed.token || token;
-  } catch {
-    // Plaintext token string; keep as-is.
-  }
-
-  cachedBearerToken = token;
-  cachedTokenExpiresAt = Date.now() + TOKEN_TTL_MS;
-  return token;
+  if (!forceRefresh && entry.token && Date.now() < entry.expiresAt) return entry.token;
+  if (entry.pending) return entry.pending;
+  if (forceRefresh) { entry.token = null; entry.expiresAt = 0; }
+  const pending = (async () => {
+    const resp = await fetch(`${GARMIN_BASE_URL}/personalapitoken-service/personal-api/personal-api-key/token`, {
+      method:"POST", redirect:"error", headers:{ Authorization:`ApiKey ${ctx.apiKey}`, Accept:"*/*" },
+    });
+    if (!resp.ok) throw new Error(`Garmin token exchange failed for ${ctx.account} (HTTP ${resp.status})`);
+    let token = (await resp.text()).trim();
+    try {
+      const parsed = JSON.parse(token);
+      token = typeof parsed === "string" ? parsed : parsed?.access_token ?? parsed?.token;
+    } catch { /* Garmin may provide a plaintext token. */ }
+    if (typeof token !== "string" || !token.trim() || /[<>{}\s]/.test(token)) throw new Error(`Garmin token response invalid for ${ctx.account}`);
+    const clean = token.trim();
+    entry.token = clean;
+    entry.expiresAt = Date.now() + TOKEN_TTL_MS;
+    return clean;
+  })();
+  entry.pending = pending;
+  try { return await pending; }
+  finally { if (entry.pending === pending) entry.pending = null; }
 }
 
 /**
@@ -664,6 +698,7 @@ async function getGarminHealth(dateInput, env, { debug = false } = {}) {
   const baseHigh = baseline.balancedUpper ?? null;
 
   const result = {
+    account: env.account,
     date: dateStr,
     steps: sum.movement?.steps?.value ?? sum.totalSteps ?? sum.steps ?? null,
     resting_heart_rate:
@@ -737,7 +772,7 @@ async function getGarminActivities(limitInput, env) {
   const limit = Math.min(Math.max(Math.trunc(Number(limitInput)) || 5, 1), 20);
   const raw = await fetchGarmin(`/activitylist-service/activities/search/activities?start=0&limit=${limit}`, env);
   if (raw?.__upstreamError) return raw;
-  return activityRows(raw).map(activitySummary);
+  return activityRows(raw).map(act => ({ ...activitySummary(act), account:env.account }));
 }
 
 function activityRows(raw) {
@@ -818,9 +853,9 @@ async function getGarminActivitiesByDate(args, env) {
   if (subtype) query.set("activitySubType", subtype);
   const raw = requireUpstreamSuccess(await fetchGarmin(`/activitylist-service/activities/search/activities?${query}`, env), "Activity search");
   const originals = activityRows(raw);
-  const rows = originals.map(activitySummary);
+  const rows = originals.map(act => ({ ...activitySummary(act), account:env.account }));
   if (args.include_raw === true) rows.forEach((row, index) => { row.raw = originals[index]; });
-  return { start_date, end_date, activity_type: type, activity_sub_type: subtype, start, limit, returned: rows.length,
+  return { account:env.account, start_date, end_date, activity_type: type, activity_sub_type: subtype, start, limit, returned: rows.length,
     next_start: rows.length ? start + rows.length : null,
     missing_activity_ids: rows.filter(row => !row.activity_id).length, activities: rows };
 }
@@ -872,12 +907,12 @@ const READONLY_DATASETS = Object.freeze({
 });
 function readonlyCatalog() {
   return { source:"Garmin official Personal API Python client", max_days_per_range:31,
-    availability:"Documented, not proof of device or account data availability.",
+    availability:"Documented, not proof of device or account data availability.", accounts:[DEFAULT_ACCOUNT,SECONDARY_ACCOUNT], default_account:DEFAULT_ACCOUNT,
     datasets:Object.entries(READONLY_DATASETS).map(([dataset,[kind]]) => ({
       dataset, required: {range:["start_date","end_date"], date:["date"], date_pair:["date","today_date"], id:["activity_id"], none:[]}[kind],
       optional: dataset === "body_battery" ? ["chunks"] : dataset === "vo2_max" ? ["sport"] : [],
     })),
-    other_tools:["get_garmin_health","get_garmin_activities","get_garmin_activities_by_date","get_garmin_activity_types","get_garmin_activity_fit"],
+    other_tools:["get_garmin_health","get_garmin_activities","get_garmin_activities_by_date","get_garmin_activity_types","get_garmin_activity_fit","get_garmin_accounts"],
   };
 }
 async function getReadonlyData(args,env) {
@@ -896,7 +931,7 @@ async function getReadonlyData(args,env) {
   }
   const path=route(a,b,args);
   const data=requireUpstreamSuccess(await fetchGarmin(path,env),args.dataset);
-  return {dataset:args.dataset,data};
+  return {account:env.account,dataset:args.dataset,data};
 }
 
 const MAX_ORIGINAL_BYTES = 4 * 1024 * 1024;
@@ -974,8 +1009,8 @@ async function getGarminActivityFit(activityId, env) {
   const bytes = await readBoundedArchive(resp);
   const members = archiveMembers(bytes);
   return { content: [
-    { type: "text", text: JSON.stringify({ activity_id: id, bytes: bytes.length, format: "zip", fit_members: members.filter(member => member.fit), members, note: "Directory validated; FIT content must still be decompressed and parsed. A missing FIT member is not a successful FIT download." }) },
-    { type: "resource", resource: { uri: `garmin://activity/${id}/original.zip`, mimeType: "application/zip", blob: encodeArchive(bytes) } },
+    { type: "text", text: JSON.stringify({ account:env.account, activity_id: id, bytes: bytes.length, format: "zip", fit_members: members.filter(member => member.fit), members, note: "Directory validated; FIT content must still be decompressed and parsed. A missing FIT member is not a successful FIT download." }) },
+    { type: "resource", resource: { uri: env.account===DEFAULT_ACCOUNT ? `garmin://activity/${id}/original.zip` : `garmin://account/secondary/activity/${id}/original.zip`, mimeType: "application/zip", blob: encodeArchive(bytes) } },
   ] };
 }
 
@@ -996,7 +1031,7 @@ async function handleMcpPost(request, env) {
     return jsonRpcResult(id, {
       protocolVersion: "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "garmin-mcp-worker", version: "2.0.0" },
+      serverInfo: { name: "garmin-mcp-worker", version: "3.0.0" },
     });
   }
 
@@ -1014,22 +1049,26 @@ async function handleMcpPost(request, env) {
 
     try {
       let data;
-      if (toolName === "get_garmin_health") {
-        data = await getGarminHealth(args.date, env);
-      } else if (toolName === "get_garmin_activities") {
-        data = await getGarminActivities(args.limit, env);
-      } else if (toolName === "get_garmin_activities_by_date") {
-        data = await getGarminActivitiesByDate(args, env);
-      } else if (toolName === "get_garmin_activity_types") {
-        data = requireUpstreamSuccess(await fetchGarmin("/activity-service/activity/activityTypes/simple", env), "Activity types");
+      if (!MCP_TOOLS.some(t => t.name === toolName)) return jsonRpcError(id,-32601,`Unknown tool: ${toolName}`);
+      if (toolName === "get_garmin_accounts") {
+        data = listAccounts(env);
       } else if (toolName === "get_garmin_readonly_catalog") {
         data = readonlyCatalog();
-      } else if (toolName === "get_garmin_readonly_data") {
-        data = await getReadonlyData(args,env);
-      } else if (toolName === "get_garmin_activity_fit") {
-        return jsonRpcResult(id, await getGarminActivityFit(args.activity_id, env));
       } else {
-        return jsonRpcError(id, -32601, `Unknown tool: ${toolName}`);
+        const ctx = accountContext(env,args.account);
+        if (toolName === "get_garmin_health") {
+          data = await getGarminHealth(args.date, ctx);
+        } else if (toolName === "get_garmin_activities") {
+          data = await getGarminActivities(args.limit, ctx);
+        } else if (toolName === "get_garmin_activities_by_date") {
+          data = await getGarminActivitiesByDate(args, ctx);
+        } else if (toolName === "get_garmin_activity_types") {
+          data = requireUpstreamSuccess(await fetchGarmin("/activity-service/activity/activityTypes/simple",ctx),"Activity types");
+        } else if (toolName === "get_garmin_readonly_data") {
+          data = await getReadonlyData(args,ctx);
+        } else if (toolName === "get_garmin_activity_fit") {
+          return jsonRpcResult(id,await getGarminActivityFit(args.activity_id,ctx));
+        }
       }
 
       return jsonRpcResult(id, {
@@ -1075,7 +1114,9 @@ export default {
     if (request.method === "GET" && (url.pathname === "/health" || url.pathname === "/")) {
       try {
         const date = url.searchParams.get("date") || "today";
-        const data = await getGarminHealth(date, env, {
+        if (url.searchParams.getAll("account").length > 1) return jsonResponse({error:"Select only one Garmin account"},400);
+        const ctx = accountContext(env,url.searchParams.has("account") ? url.searchParams.get("account") : undefined);
+        const data = await getGarminHealth(date, ctx, {
           debug: url.searchParams.get("debug") === "1",
         });
         return jsonResponse(data);

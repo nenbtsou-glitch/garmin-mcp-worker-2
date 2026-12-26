@@ -77,3 +77,9 @@ npm run dev
 - 官方資料來源：https://github.com/garmin/connect-personal-api-python/blob/main/src/garmin_personal_api/client.py
 
 V2 亦保留本專案原本擴充之健康摘要欄位。保留既有 Cloudflare Secrets，勿將金鑰放入網址或 Git。
+
+### V3 — Multi-account (private, read-only)
+- Keep the original `GARMIN_PERSONAL_API_KEY` and `MCP_ACCESS_TOKEN` unchanged; original account alias and default: `ultranenb`.
+- In the same Cloudflare Worker, add a **Secret** named `GARMIN_PERSONAL_API_KEY_SECONDARY` containing the distinct Garmin Personal API Key of the authorized second account; do not put it in a URL, chat or code. Use `account: "secondary"` explicitly (or `/health?account=secondary` with Bearer authentication). Unknown, unavailable or identical account keys cause an error, never fallback to primary.
+- `get_garmin_accounts` lists configured aliases without exposing secrets. All data-fetching tools accept `account` and retain read-only routes. Each account uses an independent token cache; rotation invalidates the matching cache. Default and secondary FIT resource URIs cannot collide. Existing MCP OAuth/password protection remains unchanged; all clients you authorize to this same MCP can explicitly select either configured account. Only connect accounts you are authorized to access; do not share the MCP access password.
+- Refresh MCP tool definitions in the existing client if `account` is not visible. Existing queries that omit it safely remain on `ultranenb`.
